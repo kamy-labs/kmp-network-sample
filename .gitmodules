@@ -1,0 +1,3 @@
+[submodule "modules/kmp-network"]
+	path = modules/kmp-network
+	url = git@github.com:kamy-labs/kmp-network.git
