@@ -29,3 +29,4 @@ dependencyResolutionManagement {
 
 include(":androidApp")
 include(":shared")
+includeBuild("modules/kmp-network")
