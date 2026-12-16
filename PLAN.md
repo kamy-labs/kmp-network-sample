@@ -44,6 +44,7 @@ flowchart TD
 
     subgraph Network["Network module (kmp-network)"]
         AC["ApiClient"]
+        CH["Sender chain (internal)<br/>PendingCalls → Retry → Auth → Http"]
         TRC["TokenRefreshCoordinator"]
         TS["TokenStore (interface)"]
         TRF["TokenRefresher (interface)"]
@@ -56,9 +57,10 @@ flowchart TD
     AM -->|uses| AC
     TSI -.->|implements| TS
     TSI --> SS
-    AC --> TRC
-    TRC -->|"read / save tokens"| TS
-    AC -->|HTTPS| Server
+    AC --> CH
+    CH --> TRC
+    TRC -->|"read / replace tokens"| TS
+    CH -->|HTTPS| Server
     TRC -->|"refresh()"| TRF
     TRI -.->|implements| TRF
     TRI -->|"POST /auth/v1/refresh"| Server
@@ -211,6 +213,7 @@ class NetworkConfig(                      // built via DSL builder
     val retryPolicy: RetryPolicy = RetryPolicy(maxRetries = 2),  // global default (5.4)
     val retryRules: List<ScopedRetryPolicy> = emptyList(),       // scoped retry defaults (5.6)
     val authErrorRules: AuthErrorRules = AuthErrorRules(),       // host says which responses mean "token expired" / "session over" (5.3)
+    val onSessionExpired: () -> Unit = {},                  // called once when the refresh is rejected; Auth turns it into SessionEvent.Expired (5.3)
 )
 
 // Host-provided: the modules hard-code no status or error code
@@ -266,6 +269,14 @@ class ApiClient {                              // the "default" group
     // T = Unit: any 2xx is Success(Unit) and the body is not parsed (used by /logout, DELETE /account)
 
     fun group(name: String, block: ApiGroupConfig.() -> Unit = {}): ApiClient  // scoped view, see 5.6
+
+    // Asks for new tokens now, even if the current one is still valid. Joins a refresh that is already running.
+    // Returns no token. Signed out or no token store → Failure(SessionExpired)
+    suspend fun refreshToken(): ApiResult<Unit>
+
+    // For logout, account deletion and link: refuses new authenticated calls, waits for the important ones,
+    // then runs block. Only calls made with the client passed to block are let through meanwhile (5.8)
+    suspend fun <T> afterPendingCalls(timeoutMs: Long = 10_000, block: suspend (ApiClient) -> T): T
 }
 
 data class CallOptions(
@@ -273,6 +284,7 @@ data class CallOptions(
     val headers: Map<String, String> = emptyMap(), // one-off extra headers
     val skipHeaders: Set<String> = emptySet(),     // drop specific global/group headers for this call
     val retry: RetryPolicy? = null,                // null → group, then global
+    val finishBeforeLogout: Boolean? = null,       // true → logout waits for this call (5.8); null → group default
 )
 
 class ApiGroupConfig {
@@ -282,16 +294,19 @@ class ApiGroupConfig {
     var headers: Map<String, String> = emptyMap()  // fixed, for this group only
     val headerProviders: MutableList<HeaderProvider> = mutableListOf() // dynamic, for this group only
     var retry: RetryPolicy? = null
+    var finishBeforeLogout: Boolean = false        // true → logout waits for the calls of this group (5.8)
 }
 
 interface TokenStore {                         // implemented internally by Auth
     suspend fun snapshot(): TokenSnapshot?     // accessToken, refreshToken, expiresAtEpochMs, generation
-    suspend fun save(tokens: TokenSnapshot)
-    suspend fun clear()
+    // Saves the tokens (null = clear) only if the stored generation is still the expected one.
+    // Check and write are ONE atomic step; returns false if nothing was changed (5.3 step 8)
+    // (also when the store is empty). A generation is never used twice, even after a clear
+    suspend fun replace(expectedGeneration: Long, tokens: TokenSnapshot?): Boolean
 }
 
 fun interface TokenRefresher {                 // implemented internally by Auth: the only place that knows /auth/v1/refresh
-    // bareClient: same headers and error parsing, but NO auth gate, so the refresh call can't recurse
+    // bareClient: same headers and error parsing, but NO auth gate and NO retries, so the refresh call can't recurse
     suspend fun refresh(current: TokenSnapshot, bareClient: ApiClient): ApiResult<TokenSnapshot>
 }
 ```
@@ -310,20 +325,23 @@ fun interface TokenRefresher {                 // implemented internally by Auth
 
 Auth only stores the expiry; the app only reads `accessToken` and observes `sessionEvents`. Neither checks expiry.
 
-**Who attaches the token:** the Network module, in the auth-gate step of the pipeline. The app never adds `Authorization` itself: any call through `apiClient` with `auth = true` gets it automatically.
+**Who attaches the token:** the Network module, in the auth gate (`AuthSender`, 5.7). The app never adds `Authorization` itself: any call through `apiClient` with `auth = true` gets it automatically.
 
-1. **Proactive gate:** before each authenticated request, `awaitValidToken()`. If the access token expires within a 60 s margin (`expiresIn` = 900 s), refresh first.
+1. **Proactive gate:** before each authenticated request, `validToken()`. If the access token expires within a 60 s margin (`expiresIn` = 900 s), refresh first.
 2. **Single flight:** `Mutex` + one shared `Deferred`. The first caller starts the refresh. All other requests (new or retried) suspend on the same `Deferred`, so **nothing reaches the server with a stale token**.
 3. **Reactive path (response matches `tokenExpired`):** compare the token the request used with the current token.
    - Token already changed → retry right away.
    - Otherwise join or start a refresh, then retry **once**. A second 401 is returned as a failure (no loop).
-4. **Refresh call:** the coordinator calls `TokenRefresher.refresh(current, bareClient)`. Auth's implementation sends `POST /auth/v1/refresh` (with `refreshToken`, `deviceId`, `client`) through the bare client, which has no auth gate, so it can't recurse. The **rotated refresh token** is saved together with the access token before the gate opens.
+   - **Signed out** (there is a token store, but it is empty): the call is sent without a token, and a 401 is returned as it is, with no refresh. The server decides whether the API needs a login.
+4. **Refresh call:** the coordinator calls `TokenRefresher.refresh(current, bareClient)`. Auth's implementation sends `POST /auth/v1/refresh` (with `refreshToken`, `deviceId`, `client`) through the bare client, which has no auth gate and no retries, so it can't recurse. The **rotated refresh token** is saved together with the access token before the gate opens.
 5. **Refresh rejected** (the refresher's failure matches `sessionInvalid`; this is also what happens after a login on another device, see below): clear the store, fail all waiting requests with `ApiError.SessionExpired`, and emit `SessionEvent.Expired`.
 6. **Network error during refresh:** keep the tokens, fail the waiting requests with `ApiError.Network`, and let the next request try again. **Known limit:** the backend invalidates the old refresh token immediately, with no grace window. If the server completed the refresh but the response was lost, the next attempt is rejected and the session ends (step 5); the user logs in again. The client can't prevent this; `/refresh` is never auto-retried (5.4) so we don't make it more likely. A network failure alone **never** logs the user out.
 7. **Cancellation:** the refresh runs in the coordinator's own `SupervisorJob` scope, so cancelling one caller doesn't cancel the shared refresh.
    - **One active session per account (confirmed by the backend):** when the user logs in on another device, the server revokes this device's access and refresh tokens **with immediate effect** and issues new ones to the other device. Here, the very next authenticated call is rejected, the refresh is rejected too, and the session ends through this same step. Nothing extra is needed in the client.
    - The server returns the **normal invalid / expired token error** for this; there is no separate code for "signed in on another device" (suggested to the backend as good to have, 11.1 G1). So the client can't tell the two apart, and the host shows one message for both (e.g. "Your session has ended. Please sign in again.").
-8. **Session generation (no stale saves):** every login, link, logout and account deletion bumps a `generation` number stored with the tokens. A refresh remembers the generation it started with and saves its result **only if the generation is unchanged**. So a refresh that finishes just after `logout()` is discarded and can't sign the user back in, and `logout()` never waits for the network.
+8. **Session generation (no stale saves):** every login, link, logout and account deletion bumps a `generation` number stored with the tokens. A refresh remembers the generation it started with and saves its result **only if the generation is unchanged**. `TokenStore.replace` does the check and the write as one atomic step; with a separate check and `save()`, a logout in between would be undone. So a refresh that finishes just after `logout()` is discarded and can't sign the user back in, and clearing the tokens never has to wait for a running refresh.
+   - **A generation is never used twice.** The counter is stored separately from the tokens and only goes up; clearing the tokens doesn't reset it, and neither does an app restart. Otherwise a logout followed by a login could get the old number again, and a late refresh would overwrite the new session.
+   - **A call stays in its session.** A call belongs to the generation it found when it first reached the gate. If the generation changes while the call waits for a refresh or between two tries, the call fails with `ApiError.SessionExpired` and is not sent again; otherwise one user's request could go out with another user's token. `onSessionExpired` is not called, because the new session is fine. This also applies to `link()`, which can change the account; the app repeats such a call if it still needs it. Calls that must not be lost this way are marked `finishBeforeLogout` (5.8).
 9. **App start:** the saved tokens are read from storage once. Requests made before that read finishes simply wait at the gate. Then the normal rules apply: valid token → use it; expired → refresh with the saved refresh token; refresh rejected → session over (step 5); no network → session kept (step 6).
 10. **One coordinator per backend:** two coordinators would both refresh, and the second would be rejected because the old refresh token dies immediately. `AuthModule.create` therefore returns the same `AuthManager` for the same `baseUrl` (6.1).
 
@@ -335,30 +353,30 @@ sequenceDiagram
     participant S as TokenStore
     participant API as Server
 
-    A->>C: awaitValidToken()
+    A->>C: validToken()
     C->>S: snapshot()
     S-->>C: token expires soon
     C->>C: lock mutex, start shared refresh (Deferred)
-    B->>C: awaitValidToken()
+    B->>C: validToken()
     Note over B,C: B suspends on the same Deferred,<br/>nothing is sent with the stale token
     C->>API: TokenRefresher.refresh() → POST /auth/v1/refresh (sent by Auth)
     alt refresh OK
         API-->>C: new accessToken + rotated refreshToken
-        C->>S: save(tokens)
+        C->>S: replace(generation, tokens)
         C-->>A: new token
         C-->>B: new token
         A->>API: original request (new token)
         B->>API: original request (new token)
     else refresh rejected
         API-->>C: 401 / invalid refresh token
-        C->>S: clear()
+        C->>S: replace(generation, null)
         C-->>A: ApiError.SessionExpired
         C-->>B: ApiError.SessionExpired
         Note over C: emit SessionEvent.Expired
     end
 ```
 
-Built as a small **custom Ktor plugin** rather than Ktor's built-in `Auth { bearer {} }`. The built-in plugin doesn't do proactive gating or give clean `SessionExpired` propagation.
+Built as **one link in our own sender chain** (`AuthSender`, 5.7), not as a Ktor plugin and not with Ktor's built-in `Auth { bearer {} }`. The reasons are in 13.3.
 
 ### 5.4 Retry Policy (configurable, per-API override)
 
@@ -391,7 +409,7 @@ apiClient.get<Feed>("/feed", options = CallOptions(retry = RetryPolicy(maxRetrie
 ```
 
 **What is retried (default `retryOn`)**
-- Network / IO errors and timeouts
+- Network / IO errors and timeouts (of the call itself, not of a token refresh, see below)
 - HTTP 5xx
 - HTTP 429, waiting for `Retry-After` if the server sends it
 
@@ -403,6 +421,7 @@ apiClient.get<Feed>("/feed", options = CallOptions(retry = RetryPolicy(maxRetrie
 - The **401 → refresh → retry once** in 5.3 is separate. It does **not** use up the retry count, and it still happens with `maxRetries = 0`.
 - Each retry goes through the token gate again, so a retry never goes out with a stale token.
 - If the session expires during retries, the call stops at once with `ApiError.SessionExpired`.
+- If the refresh itself fails, for any reason, the call stops with that error and is not retried (`canRetry = false`, 5.7).
 - The refresh call is **never retried** (0 retries, fixed). The backend invalidates the old refresh token immediately, so a repeated refresh with an already rotated token would end the session.
 
 **Defaults the Auth module sets for its own endpoints**
@@ -451,7 +470,7 @@ networkConfig {
 
 **Rules**
 - `HeaderProvider` is `suspend`, so it can read DataStore or settings. Several providers can be registered; they're merged in registration order.
-- **Dynamic headers apply to ALL calls**, including Auth's own calls and the `/refresh` call. The bare refresh client is built with the same fixed headers and providers (it skips only the auth plugin).
+- **Dynamic headers apply to ALL calls**, including Auth's own calls and the `/refresh` call. The bare refresh client is built with the same fixed headers and providers (it goes straight to `HttpSender`, so it skips only the retry and token links, 5.7).
 - **Precedence (later wins):** fixed → global providers (filtered by scope) → group fixed → group providers → per-call `headers` → `skipHeaders` removed → `Authorization`.
 - **`Authorization` is protected:** fixed, dynamic, group and per-call headers can't set or override it. This keeps the "consumer can't modify the token" rule.
 - **Token scope:** `Authorization` is added only for requests to the `baseUrl` host, unless a group explicitly sets `sendAuthToken = true`.
@@ -510,6 +529,90 @@ networkConfig {
 | 3. Per-call (`CallOptions`) | ✓ (+ skip) | ✓ | ✓ |
 | 4. `Authorization` | always last, protected | – | – |
 
+### 5.7 Internal Structure: Sender Chain & SOLID
+
+`ApiClient` must not grow with every feature. It only offers the public functions and converts JSON. Everything else is a link in a chain of small `internal` classes, where each link does one job and passes the request on:
+
+```mermaid
+flowchart LR
+    AC["ApiClient<br/>public API, JSON"] --> PS["PendingCallsSender<br/>running calls"]
+    PS --> RS["RetrySender<br/>policy, backoff"]
+    RS --> AS["AuthSender<br/>token, 401 → refresh"]
+    AS --> HS["HttpSender<br/>headers, one request"]
+    HS --> K["Ktor<br/>OkHttp / Darwin"]
+    AS --> TRC["TokenRefreshCoordinator<br/>single-flight refresh"]
+    BC["bare ApiClient<br/>(refresh call only)"] --> HS
+```
+
+```kotlin
+internal fun interface Sender {
+    suspend fun send(request: ApiRequest): ApiResponse
+}
+
+// What the links tell each other, besides the call and its result:
+//   ApiRequest.accessToken: String?   set by AuthSender, written as the Authorization header by HttpSender
+//   ApiResponse.canRetry: Boolean     true by default; AuthSender sets false when no valid token could be had
+```
+
+| Class | Its only job |
+|---|---|
+| `ApiClient` | Public functions; request body to JSON, response JSON to `T`. `refreshToken()` only passes the request on to the coordinator |
+| `PendingCallsSender` | Knows which calls are running; before a logout it refuses new ones and waits for the important ones (5.8) |
+| `RetrySender` | Picks the retry policy (5.4), waits, sends again |
+| `AuthSender` | The auth gate: puts a valid token on the request; on `tokenExpired`, gets a new one and sends once more (5.3) |
+| `HttpSender` | Makes one HTTP request. Helper functions build the headers (5.5) and parse the error envelope |
+| `TokenRefreshCoordinator` | Decides when to refresh; runs one refresh at a time |
+| `createSender()` | The only place that puts the chain, the coordinator and the bare client together |
+
+**Rules**
+- **The order is fixed:** retry is outside the token link, so every retry passes the auth gate again, and a refresh never uses up a retry.
+- **`PendingCallsSender` is first**, so a call counts as running until its last retry is done.
+- **No token store set:** `PendingCallsSender` and `AuthSender` are left out of the chain.
+- **A failed refresh is final:** `AuthSender` returns the error with `canRetry = false`, and `RetrySender` stops, because another try would repeat the refresh. Without this mark, a network error from the refresh would look like one from the call. `RetrySender` still knows nothing about tokens.
+- **Only `HttpSender` writes `Authorization`:** it removes the header from all other sources and then adds `ApiRequest.accessToken`, if there is one.
+- **Signed out, or the session changed between two tries:** see 5.3 steps 3 and 8.
+- **Links return errors, they don't throw** (except cancellation).
+
+**SOLID, for both modules**
+
+| Principle | Network | Auth |
+|---|---|---|
+| **Single responsibility** | One job per link (table above) | `AuthManager` only delegates. `LoginFlow`: login and link; `LogoutFlow`: logout and account deletion; `ProvidersCache`: `/providers`; `AuthRepository`: HTTP calls; `TokenStoreImpl`: tokens and generation; `SecureStorage`: encrypted storage |
+| **Open/closed** | New behaviour across all calls = a new link; `ApiClient` and the other links' jobs stay the same | A new login method = a new `LoginMethod` subtype, a `LoginStrategy` and its registry entry; `LoginFlow` stays the same, because differences between methods are strategy properties |
+| **Liskov substitution** | Every `Sender` keeps the same contract (returns errors, throws only on cancellation), so a link works with any next link, including a fake | Any `LoginStrategy` or `SocialAuthProvider` works in the same flow; the registry makes sure a strategy only gets its own method type |
+| **Interface segregation** | `Sender`, `HeaderProvider` and `TokenRefresher` have one function each; `TokenStore` has two | `SocialAuthProvider` has only sign-in and sign-out |
+| **Dependency inversion** | Links depend on `Sender`; the coordinator depends on `TokenStore` and a refresh function, not on Auth | Auth implements Network's interfaces; `auth-social` implements Auth's; the flows depend on the `SecureStorage` interface, not on Keystore or Keychain |
+
+SOLID is a guide here, not a goal: a class or interface is added only when it separates a real job (see "Deliberately not used" in 7).
+
+### 5.8 Finishing Important Calls Before Logout
+
+An important call, such as placing an order, should not be lost because the user taps logout. The app marks such calls; logout waits only for those, so a slow or unimportant call can't hold the user up.
+
+```kotlin
+paymentsApi.post<Order, OrderBody>("/orders", body, CallOptions(finishBeforeLogout = true))   // one call
+apiClient.group("payments") { basePath = "/payments/v1"; finishBeforeLogout = true }          // a whole group
+```
+
+The default is `false`. It is not called "priority", because it doesn't change the order in which calls are sent.
+
+**What happens on `logout()`**
+1. New calls with `auth = true` are refused with `ApiError.SessionExpired`; otherwise the wait might never end. Calls with `auth = false` are not affected.
+2. Logout waits for the marked calls, including their retries and any token refresh, for **at most 10 seconds** in total.
+3. Normal calls are not waited for. One that is already sent may still return its result, but it isn't sent again once the tokens are cleared (5.3 step 8).
+4. `POST /logout` is sent, then the tokens are cleared, and new calls are accepted again.
+
+**Rules**
+- **Same for `deleteAccount()` and `link()`.** `link()` waits just before `POST /link`, after the native sign-in, so new calls are refused only for a short time.
+- **Time limit reached:** logout goes on. The calls are not cancelled, but they can't be sent again after the tokens are cleared.
+- **Logout cancelled or failed:** new calls are always accepted again afterwards.
+- **One event:** if a token refresh is rejected while a logout is running, Auth emits only `LoggedOut`, not `Expired`.
+- **The app** shows its own "Signing out…" state while `logout()` runs.
+
+**What the client can't do**
+- **The server ended the session** (e.g. a login on another device): the tokens are already dead, so pending calls can't finish, marked or not. They fail with `SessionExpired` (5.3 step 5).
+- **Time limit reached, app closed or connection lost:** the client can't know whether the server processed the call. For orders and payments, the backend should accept a unique request ID, so the app can safely send the same one again (11.1 G2).
+
 ---
 
 ## 6. Auth Module (`kmp-auth`)
@@ -547,7 +650,7 @@ class AuthManager {
     suspend fun login(method: LoginMethod): AuthResult<Account>                  // ONE entry point for every method
     suspend fun link(method: LoginMethod): AuthResult<LinkResult>                // same methods, upgrades the current account
     suspend fun requestOtp(destination: OtpDestination): AuthResult<OtpSession>  // OTP step 1: send the code
-    suspend fun requestTokenRefresh(): ApiResult<Unit>   // delegates to the Network coordinator
+    suspend fun requestTokenRefresh(): ApiResult<Unit>   // calls apiClient.refreshToken() (5.2)
     suspend fun logout(): ApiResult<Unit>
     suspend fun deleteAccount(): ApiResult<Unit>
 }
@@ -621,7 +724,7 @@ authManager.link(LoginMethod.Social(SocialProvider.GOOGLE))      // guest → Go
 
 There is no `setToken` / `setRefreshToken`. `TokenStore` and `SecureStorage` are `internal`.
 
-`AuthConfig` builds the `NetworkConfig` itself: it passes on the host's headers, retry settings and `AuthErrorRules`, and plugs in its own `TokenStore`, `TokenRefresher` and device-ID header provider (5.3, 5.5, 5.6).
+`AuthConfig` builds the `NetworkConfig` itself: it passes on the host's headers, retry settings and `AuthErrorRules`, and plugs in its own `TokenStore`, `TokenRefresher`, `onSessionExpired` (emits `SessionEvent.Expired`) and device-ID header provider (5.3, 5.5, 5.6).
 
 Auth calls its endpoints through an internal group: `apiClient.group("auth") { basePath = "/auth/v1"; auth = false }`, overriding `auth = true` per call for `/link`, `/logout` and `DELETE /account`. Host rules can therefore exclude or target Auth's calls with the `"auth"` group name.
 
@@ -631,12 +734,14 @@ Auth calls its endpoints through an internal group: `apiClient.group("auth") { b
 internal interface LoginStrategy<M : LoginMethod> {
     val provider: String                 // "guest", "google", "facebook", "apple", "password", "otp"
     val credentialType: String           // "device_secret", "id_token" ("password", "otp" later)
+    val retryExpiredChallenge: Boolean   // true for guest; false for social, whose id token is bound to the old nonce (6.2)
     suspend fun challenge(method: M): Challenge?                          // null → no challenge needed
     suspend fun credential(method: M, challenge: Challenge?): JsonObject  // the "credential" body field
 }
 
 internal class LoginStrategyRegistry(strategies: List<LoginStrategy<*>>) {
     fun strategyFor(method: LoginMethod): LoginStrategy<LoginMethod>      // Guest → GuestStrategy, Social → SocialLoginStrategy, …
+    // The only place with a cast to LoginStrategy<LoginMethod>; a test checks that every method gets its own strategy
 }
 
 internal class LoginFlow(/* registry, repository, tokenStore, providersCache */) {
@@ -646,10 +751,14 @@ internal class LoginFlow(/* registry, repository, tokenStore, providersCache */)
         // 2. strategy.challenge(method)                → POST /challenge (if needed)
         // 3. strategy.credential(method, challenge)    → e.g. SocialAuthProvider.signIn(nonce) → Cancelled / ProviderFailed
         // 4. POST /login or /link with provider, credentialType, challengeId, credential, deviceId, client
+        //    LINK: steps 4 and 5 run inside apiClient.afterPendingCalls (5.8)
         // 5. save tokens atomically, update authState, emit LoggedIn / AccountChanged
+        // Challenge expired in step 4: start again from step 2 once if strategy.retryExpiredChallenge, else ChallengeExpired
     }
 }
 ```
+
+`LogoutFlow` does the same for `logout()` and `deleteAccount()`: wait for the important calls (`apiClient.afterPendingCalls`, 5.8), server call, clear local data, social `signOut()`, event (6.2). `ProvidersCache` loads and saves the `/providers` result (6.1).
 
 | Strategy | Methods | Challenge | Credential body |
 |---|---|---|---|
@@ -660,7 +769,7 @@ internal class LoginFlow(/* registry, repository, tokenStore, providersCache */)
 
 **Adding a new method later:**
 - A new **social provider** (e.g. Microsoft, X) = one new `SocialProvider` value + one new `SocialAuthProvider` in `auth-social` + a switch entry in the plugin. `login()` and `SocialLoginStrategy` don't change.
-- A new **non-social method** (e.g. magic link) = one new `LoginMethod` subtype + one new strategy.
+- A new **non-social method** (e.g. magic link) = one new `LoginMethod` subtype + one new strategy + its registry entry. `LoginFlow` doesn't change.
 
 ### 6.2 Flows
 
@@ -722,15 +831,16 @@ sequenceDiagram
 ```
 
 - **Link (current account → social / password / OTP):** `link(method)` runs the same flow against `POST /link`, with Bearer + `refreshToken` in the body. If `merged: true` and the accountId changes, replace the tokens and account atomically and emit `SessionEvent.AccountChanged`.
-- **Challenge is mandatory and its expiry is enforced:** `/login` and `/link` fail without a valid, unexpired challenge (300 s). The module always requests a fresh challenge at the start of each `login()` / `link()` and never reuses one. If the server rejects the challenge as expired (e.g. the user left the Google sheet open too long), guest login requests a new challenge and retries once; social login returns `AuthError.ChallengeExpired`, because the id token is bound to the old nonce and the user must sign in again.
-- **Logout:** `POST /logout` **with the Bearer token**, then clear local tokens **even if the server call fails**, and call `signOut()` on the social provider if the session came from one.
-- **Delete account:** `DELETE /account`, then clear everything, including the guest secret.
+- **Challenge is mandatory and its expiry is enforced:** `/login` and `/link` fail without a valid, unexpired challenge (300 s). The module always requests a fresh challenge at the start of each `login()` / `link()` and never reuses one. If the server rejects the challenge as expired (e.g. the user left the Google sheet open too long), guest login requests a new challenge and retries once; social login returns `AuthError.ChallengeExpired`, because the id token is bound to the old nonce and the user must sign in again. `LoginFlow` reads this from `strategy.retryExpiredChallenge`; it never checks which method it is running.
+- **Logout:** wait for the important calls (5.8), `POST /logout` **with the Bearer token**, then clear local tokens **even if the server call fails**, and call `signOut()` on the social provider if the session came from one.
+- **Delete account:** wait for the important calls (5.8), `DELETE /account`, then clear everything, including the guest secret.
 
-### 6.3 Secure Storage (expect/actual)
+### 6.3 Secure Storage
+- **`SecureStorage` is an internal interface** with one implementation per platform, so common tests can use a fake. Only the function that creates it is `expect/actual`.
 - **Android:** DataStore + Android Keystore AES-GCM key (`EncryptedSharedPreferences` is deprecated).
 - **iOS:** Keychain, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
-- Stores: access token, refresh token, expiry, account, deviceId, guest secret, the saved `/providers` result and the last login method.
-- Writes are serialized through the coordinator's mutex and guarded by the session generation (5.3 step 8).
+- Stores: access token, refresh token, expiry, session generation (kept when the tokens are cleared, 5.3 step 8), account, deviceId, guest secret, the saved `/providers` result and the last login method.
+- `TokenStoreImpl` uses one mutex for all its writes (login, link, logout, refresh), so `replace` is atomic, and guards them by the session generation (5.3 step 8).
 - **Startup:** `authState` is `Loading` until the first read finishes, then `SignedIn` or `SignedOut`. The app shows its splash while `Loading`, so the login screen never flashes for a signed-in user.
 - **Reinstall = fresh start on both platforms.** iOS Keychain items survive an uninstall, so on the first launch after install (detected by a marker kept outside the Keychain) the module clears its leftover Keychain items. A reinstall therefore means a new guest account and a new login, as on Android.
 - **Android backup:** the store must not be restored onto another device, because the Keystore key doesn't travel with it. The module ships backup-exclusion rules for the host to reference, and in any case treats a decrypt failure as an empty store (`SignedOut`), never a crash.
@@ -877,6 +987,8 @@ In both cases the `auth` module works as normal with guest login (and password /
 
 ## 7. Design Patterns (used only where they solve a problem)
 
+How the modules follow SOLID is in 5.7.
+
 | Pattern | Where | Why |
 |---|---|---|
 | **Facade** | `AuthManager` | One entry point. Hides challenge, login, link, storage and refresh. Lets the app read tokens but not change them. |
@@ -891,17 +1003,17 @@ In both cases the `auth` module works as normal with guest login (and password /
 | **Adapter (social)** | Each `SocialAuthProvider` | Turns each SDK's result into a common `SocialCredential`. |
 | **Dependency inversion** | `SocialAuthProvider` interface in `auth`, implementations in `auth-social` | `auth` has no SDK dependency; social is optional. |
 | **Build-time configuration (code generation)** | `authSocial { }` plugin → `EnabledSocialProviders` | One switch for both platforms; disabled SDKs never enter the app. |
-| **Repository** | `AuthRepository` (remote API + `TokenStore`) | Keeps HTTP and storage apart from logic, and makes both easy to fake in tests. |
+| **Repository** | `AuthRepository` (remote API only; tokens are kept by `TokenStoreImpl`) | Keeps HTTP apart from logic and storage, and is easy to fake in tests. |
 | **Adapter / Dependency inversion** | `TokenStore` and `TokenRefresher` (Network interfaces, Auth internal impls) | Network can gate and refresh without depending on Auth or knowing its endpoints. Dependencies point one way. |
 | **Policy (Strategy)** | `RetryPolicy`: global → scoped rule → group → per-call | Retry behaviour is data, not hard-coded. Each API or group picks its own count without new code paths. |
 | **Provider (Supplier)** | `HeaderProvider` | Dynamic header values are read when each request is sent, so changes (e.g. language) apply without re-initialising. |
 | **Scoped view (Decorator)** | `apiClient.group(name) { … }` | Adds group settings on top of the shared client without new connections or a second refresh coordinator. |
 | **Specification** | `Scope.All / AllExcept / Only` | One small rule object decides which groups a header provider or retry rule applies to. |
-| **Interceptor / Chain of Responsibility** | Ktor plugin pipeline: headers → retry → auth gate → 401 refresh-retry → error mapping | Each concern is its own step, in a fixed order, testable alone. |
+| **Interceptor / Chain of Responsibility** | `Sender` chain: `PendingCallsSender` → `RetrySender` → `AuthSender` → `HttpSender` (5.7) | Each concern is its own step, in a fixed order, testable alone. |
 | **Single-flight (Mutex + shared Deferred)** | `TokenRefreshCoordinator` | Meets "no API hits the server until a valid token arrives". |
 | **Result type (sealed)** | `ApiResult<T>`, `ApiError` | Typed success and failure. No exceptions cross the module boundary. |
 | **Observer** | `authState` (StateFlow), `sessionEvents` (SharedFlow) | The app reacts to expiry or account change without polling. |
-| **expect/actual** | `SecureStorage`, `ClientInfo`, `PlatformContext` | Keychain / Keystore behind one common API. |
+| **expect/actual** | Creating the `SecureStorage` implementation, `ClientInfo`, `PlatformContext` | Keychain / Keystore behind one common API. |
 
 **Deliberately not used**
 - **Global `object` singletons for state:** they hurt testability. The app holds the single `AuthManager` instance, or injects it with Koin if it already uses Koin.
@@ -916,16 +1028,32 @@ In both cases the `auth` module works as normal with guest login (and password /
 |---|---|---|---|
 | 0 | Repo setup | `git init` host; rename host from `com.ad.networksample` to `com.tk.networksample` (3.1); create `kmp-network` and `kmp-auth` repos (`kmp-auth` with `auth`, `auth-social` + its provider modules, `auth-social-plugin`); add as submodules; `includeBuild` wiring; version catalog entries (ktor, kotlinx-serialization, kotlinx-coroutines) | – |
 | 1 | Network core | `NetworkConfig`, `HttpClientFactory`, `ApiClient`, `ApiResult`/`ApiError`, error-envelope parsing, logging, `RetryPolicy` with backoff; fixed + dynamic headers (`HeaderProvider`), per-call `CallOptions`, API groups, `Scope` include/exclude for headers and retry | Builder, Factory, Result, Interceptor, Policy, Provider, Scoped view, Specification |
-| 2 | Refresh coordinator | Custom Ktor plugin; single-flight; proactive and reactive refresh; `TokenRefresher` interface + bare client; session generation check; `SessionExpired` propagation | Single-flight, Adapter |
+| 2 | Refresh coordinator | Split `ApiClient` into the `Sender` chain (5.7); `AuthSender`; single-flight; proactive and reactive refresh; `TokenRefresher` interface + bare client; session generation check; signed-out calls; public `refreshToken()`; `SessionExpired` propagation | Chain of Responsibility, Single-flight, Adapter |
+| 2b | Finish calls before logout | `PendingCallsSender`, `finishBeforeLogout` for calls and groups, `ApiClient.afterPendingCalls()` (5.8). Built after `AuthSender` works | Chain of Responsibility |
 | 3 | Auth core | DTOs, `AuthRepository`, `LoginMethod`, `LoginStrategyRegistry`, `LoginFlow`, `AuthResult`/`AuthError`, `AuthManager`; generic `login()` with the Guest strategy; `SocialAuthProvider` interface + `SocialLoginStrategy` + lazy factory; `availableLoginMethods()`; `TokenRefresherImpl`; `Loading` state; single instance per `baseUrl`; `/providers` cache | Sealed class, Strategy, Registry, Template Method, Repository, Facade, Dependency inversion |
 | 3b | Password & OTP | **Deferred (future plan).** `PasswordStrategy`, `OtpStrategy`, `requestOtp()`; not built now. `LoginMethod.Password` / `Otp` stay reserved in the API | Strategy |
-| 4 | Secure storage | Android Keystore + DataStore and iOS Keychain actuals; deviceId and guest-secret persistence; fresh start after reinstall (iOS); decrypt-failure reset and backup exclusion (Android) | expect/actual |
-| 5 | Link, logout, delete | Merged-account handling, local cleanup, social `signOut()`, session events | Observer |
+| 4 | Secure storage | `SecureStorage` interface with Android Keystore + DataStore and iOS Keychain implementations; deviceId and guest-secret persistence; fresh start after reinstall (iOS); decrypt-failure reset and backup exclusion (Android) | expect/actual |
+| 5 | Link, logout, delete | `LogoutFlow`, merged-account handling, local cleanup, social `signOut()`, session events | Observer |
 | 5b | Auth Social | `auth-social`: Google and Apple provider modules in Kotlin expect/actual (Android + iOS), server nonce passed to each SDK; `AuthSocial.handleOpenUrl`. Apple on Android waits for the backend redirect endpoint (backend question 13) | Strategy, Provider Factory, Adapter, expect/actual |
 | 5c | Social switch plugin | `auth-social-plugin`: `authSocial { }` DSL, adds only the enabled provider modules, `EnabledSocialProviders` generation, platform config, validation. **Spike first:** Swift package import in an included build, and how the packages get linked into the Xcode app target | Build-time configuration |
 | 5d | Facebook provider | `auth-social/facebook`: Limited Login on Android (internal result Activity) and iOS; lazy SDK init. Backend support confirmed; end-to-end test once `facebook` is live in `/providers` | Strategy, expect/actual |
 | 6 | iOS consumption | Single host framework (`SharedLogic`); the only Swift code is the one-line `AuthSocial.handleOpenUrl(url)` forward. No Swift-friendly API layer: the host is Compose Multiplatform, so Swift never calls the libraries | – |
 | 7 | Sample app | `sharedUI` screen: login buttons from `availableLoginMethods()` → guest / social login → protected call → force expiry → watch queued requests resume | – |
+
+### 8.1 Steps for Phases 2 and 2b
+
+Each step is built, tested and committed before the next one starts.
+
+| Step | Work | Status |
+|---|---|---|
+| 1 | `TokenStore`, `TokenRefresher`, `TokenRefreshCoordinator` and its tests (5.3) | Done |
+| 2 | Token settings in `NetworkConfig` (5.2) | Done |
+| 3 | Split `ApiClient` into `RetrySender` → `HttpSender`, with no behaviour change (5.7) | Done |
+| 4 | Coordinator: a waiting call fails with `SessionExpired` if the session changed, instead of using the new session's token; update the test `rejectedRefreshDoesNotRemoveANewerLogin` (5.3 step 8) | Next |
+| 5 | `auth` setting for calls and groups, `ApiRequest.accessToken`, `ApiResponse.canRetry`, `AuthSender`, bare client (5.7) | – |
+| 6 | `ApiClient.refreshToken()` (5.2) | – |
+| 7 | Try it in the sample app: force an expiry and watch the waiting calls continue | – |
+| 8 | Phase 2b: `PendingCallsSender`, `finishBeforeLogout`, `afterPendingCalls()` (5.8) | – |
 
 ---
 
@@ -941,10 +1069,22 @@ In both cases the `auth` module works as normal with guest login (and password /
 - Logout and delete account: any 2xx is success regardless of body; a non-2xx is parsed from the error envelope.
 - Cancelling one waiting caller doesn't cancel the shared refresh.
 - Logout during an in-flight refresh: the refresh result is discarded (generation changed); the user stays signed out.
+- Logout and a new login during an in-flight refresh: the old result is discarded and the new session is untouched (the generation is never used twice, even after a clear or an app restart).
+- `TokenStore.replace` with an old generation, or on an empty store, returns false and changes nothing.
+- Session changed while a call waits at the gate or between two tries → `SessionExpired`, the call is not sent with the new token, `onSessionExpired` is not called.
+- Signed out with `auth = true`: the call goes out without a token; a 401 is returned with no refresh.
+- Refresh fails with a network error or a 5xx → the waiting call is not retried, even with `maxRetries > 0`; exactly one `/refresh` call.
+- No token store → calls go out without a token; a 401 is returned as a normal error.
+- `refreshToken()`: refreshes a token that is still valid; joins a running refresh; signed out → `SessionExpired`.
+- Logout waits for a call marked `finishBeforeLogout` (per call or group), including its retries and token refresh, and not for a normal call.
+- Logout stops waiting after 10 seconds (virtual time); a marked call still running is not sent again after the tokens are cleared.
+- During the wait, new `auth = true` calls → `SessionExpired`, `auth = false` calls go through, and `POST /logout` itself is let through. Afterwards new calls are accepted again, also when the logout failed or was cancelled.
+- Refresh rejected while a logout is running → only `LoggedOut` is emitted, not `Expired`.
+- `link()` waits for marked calls before `POST /link`.
 - App start: `authState` is `Loading` until storage is read; requests made meanwhile wait, then go out with the saved token.
 - App start offline with an expired token: the request fails with `ApiError.Network`; the session is kept.
 - `AuthModule.create` twice with the same `baseUrl` returns the same instance.
-- `TokenRefresher` is called through the bare client: no `Authorization` header, no recursion.
+- `TokenRefresher` is called through the bare client: no `Authorization` header, no recursion, no retry on a 5xx or network error.
 - `/providers` cache: fetch failure falls back to the saved copy; no saved copy → the login fails with the network error.
 - `availableLoginMethods()`: no saved copy and no network → `Failure(Api(Network))`; server error → `Failure(Api(Http))` with status, code and message; never an empty list on failure.
 - `lastLoginMethod()`: set after login and link; kept after logout and session expiry; cleared by account deletion.
@@ -968,7 +1108,7 @@ In both cases the `auth` module works as normal with guest login (and password /
 - `Authorization` isn't sent to a non-`baseUrl` host unless the group sets `sendAuthToken = true`.
 - `Scope.AllExcept` skips the listed groups and covers `"default"`; `Scope.Only` covers just the listed groups.
 - Retry resolution: per-call → group → scoped rule → global.
-- `login()` picks the right strategy for each `LoginMethod` and sends the correct `provider`, `credentialType` and `credential`.
+- `login()` picks the right strategy for every `LoginMethod` subtype and sends the correct `provider`, `credentialType` and `credential`.
 - Social: the nonce from `/challenge` is passed to `SocialAuthProvider.signIn`; user cancels → `AuthError.Cancelled`; SDK or configuration error → `AuthError.ProviderFailed`; nothing saved in either case (fake providers).
 - Social provider not in `AuthConfig.socialProviders` (not enabled, or `auth-social` not added) → `ProviderNotConfigured`, no network call.
 - `SocialAuthProviderFactory` creates a provider only on first use, and only once.
@@ -1033,6 +1173,7 @@ The native providers and the Gradle switch can't be covered by a mock server. Ea
 | # | Suggestion | Why | If not done |
 |---|---|---|---|
 | G1 | Return a **distinct error code** when a session was ended by a login on another device (e.g. `AUTH_SESSION_REVOKED`), separate from the normal invalid / expired token error. | Today both cases return the same error, so the app can't tell them apart. With a distinct code the app can say "You signed in on another device" instead of a generic message, which avoids confusion and support queries. | The app shows one message for both: "Your session has ended. Please sign in again." (5.3 step 5) |
+| G2 | Accept a **unique request ID** on calls that must not run twice (orders, payments). | If the connection drops or the app closes, the client can't know whether the call was processed. With an ID the server recognises a repeated call, so the app can safely send it again. | The app has to check the state first (e.g. load the order list) before it sends the call again (5.8) |
 
 Client impact if G1 is added: small. The host adds the new code to `AuthErrorRules.sessionInvalid`, and `SessionEvent.Expired` is extended to carry the server's code so the UI can pick the message.
 
@@ -1049,6 +1190,14 @@ Client impact if G1 is added: small. The host adds the new code to `AuthErrorRul
 | Connecting social to `auth` | The host passes `socialProviders = EnabledSocialProviders.all` in `AuthConfig` (6.5) |
 | App start | `authState` starts as `Loading`; a network failure never logs the user out (5.3 step 9, 6.3) |
 | Logout racing a refresh | Session generation check; a stale refresh result is discarded (5.3 step 8) |
+| `TokenStore` writes | One atomic `replace(expectedGeneration, tokens?)` instead of `save` / `clear` (5.2, 5.3 step 8) |
+| Where retries and tokens live | In our own `Sender` chain, not in `ApiClient` and not in a Ktor plugin (5.7) |
+| Refresh failed | The waiting call is not retried; `AuthSender` marks the response with `canRetry = false` (5.7) |
+| Session changes during a call | The call fails with `SessionExpired` and is never sent with another session's token; also after `link()` (5.3 step 8) |
+| Calls still running at logout | Logout waits up to 10 seconds for calls marked `finishBeforeLogout`; off by default (5.8) |
+| Server ends the session | Pending calls fail with `SessionExpired`; the client can't finish them (5.3 step 5, 5.8) |
+| Signed out, `auth = true` | Sent without a token; a 401 is returned with no refresh (5.3 step 3) |
+| App asks for a refresh | Public `ApiClient.refreshToken()`; `AuthManager.requestTokenRefresh()` calls it (5.2, 6.1) |
 | Second `AuthModule.create` | Returns the same instance for the same `baseUrl` (5.3 step 10) |
 | Who calls `/refresh` | Auth, through the `TokenRefresher` interface; Network only decides when (5.2, 5.3) |
 | Apple on Android redirect | Backend-hosted endpoint (6.5.4, backend question 13) |
@@ -1112,6 +1261,8 @@ KMPAuth is a well-organised KMP social-login library (Apache 2.0; Google, Apple,
 | Alternative | Why not |
 |---|---|
 | Ktor's built-in `Auth { bearer {} }` plugin | No proactive gating before expiry and no clean `SessionExpired` propagation (5.3) |
+| Our own Ktor plugin for tokens and retries | It would have to throw `SessionExpired` and have it converted back to an `ApiResult`, and the group and call settings would have to be attached to every request. The `Sender` chain does the same without that (5.7) |
+| OkHttp `Interceptor` for headers and tokens | Android only; iOS would need a second implementation |
 | App passes a `getIdToken(nonce)` callback per provider | Replaced by centralized social auth: the app passes only the provider |
 | Social SDKs inside the `auth` module | Every app would ship every SDK; `auth` stays SDK-free |
 | Host picks a separate artifact per social provider | The host keeps one `authSocial { }` switch. Provider modules exist internally, but the plugin adds them; the host never lists them |
