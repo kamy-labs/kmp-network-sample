@@ -89,5 +89,6 @@ private fun ApiResult<Unit>.describe(): String = when (this) {
         is ApiError.Network -> "No connection"
         is ApiError.Serialization -> "Unexpected response format"
         ApiError.SessionExpired -> "Session expired"
+        ApiError.SessionChanging -> "Session is changing, try again"
     }
 }

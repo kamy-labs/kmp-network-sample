@@ -257,7 +257,8 @@ sealed interface ApiError {
     data class Http(val status: Int, val code: String?, val message: String?, override val attempts: Int = 1) : ApiError
     data class Network(val cause: Throwable, override val attempts: Int = 1) : ApiError
     data class Serialization(val cause: Throwable, override val attempts: Int = 1) : ApiError
-    data object SessionExpired : ApiError { override val attempts: Int = 1 }  // refresh rejected, user must log in again
+    data object SessionExpired : ApiError { override val attempts: Int = 1 }  // this call's session is over; show the login screen on onSessionExpired, not on this error
+    data object SessionChanging : ApiError { override val attempts: Int = 1 } // stopped because a logout, account deletion or link is running (5.8)
 }
 
 class ApiClient {                              // the "default" group
@@ -272,6 +273,7 @@ class ApiClient {                              // the "default" group
 
     // Asks for new tokens now, even if the current one is still valid. Joins a refresh that is already running.
     // Returns no token. Signed out or no token store → Failure(SessionExpired)
+    // During a logout or link → Failure(SessionChanging), except on the client passed to the block (5.8)
     suspend fun refreshToken(): ApiResult<Unit>
 
     // For logout, account deletion and link: refuses new authenticated calls, waits for the important ones,
@@ -598,14 +600,16 @@ apiClient.group("payments") { basePath = "/payments/v1"; finishBeforeLogout = tr
 The default is `false`. It is not called "priority", because it doesn't change the order in which calls are sent.
 
 **What happens on `logout()`**
-1. New calls with `auth = true` are refused with `ApiError.SessionExpired`; otherwise the wait might never end. Calls with `auth = false` are not affected.
+1. New calls with `auth = true` are refused with `ApiError.SessionChanging`; otherwise the wait might never end. It is not `SessionExpired`, because the user may still be signed in, for example during a link. `refreshToken()` is refused in the same way. Calls with `auth = false` are not affected.
 2. Logout waits for the marked calls, including their retries and any token refresh, for **at most 10 seconds** in total.
-3. Normal calls are not waited for. One that is already sent may still return its result, but it isn't sent again once the tokens are cleared (5.3 step 8).
-4. `POST /logout` is sent, then the tokens are cleared, and new calls are accepted again.
+3. Normal calls are not waited for. One that is already sent may still return its result, but once step 5 starts it gets no token any more: it isn't sent again, starts no refresh and fails with `SessionChanging`.
+4. Logout waits for a token refresh that is already running. If that refresh were rejected during step 5, it would end the session, even after a successful link.
+5. `POST /logout` is sent, then the tokens are cleared, and new calls are accepted again.
 
 **Rules**
 - **Same for `deleteAccount()` and `link()`.** `link()` waits just before `POST /link`, after the native sign-in, so new calls are refused only for a short time.
-- **Time limit reached:** logout goes on. The calls are not cancelled, but they can't be sent again after the tokens are cleared.
+- **Time limit reached:** logout goes on. The calls are not cancelled, but they can't be sent again once step 5 starts. The limit covers only the marked calls; a running refresh ends by itself at the request timeout (15 seconds by default).
+- **One after another:** a logout and a link never run at the same time; the second one waits for the first. So Auth reads the tokens inside the `afterPendingCalls` block, and never calls `afterPendingCalls` inside such a block, because it would wait for itself.
 - **Logout cancelled or failed:** new calls are always accepted again afterwards.
 - **One event:** if a token refresh is rejected while a logout is running, Auth emits only `LoggedOut`, not `Expired`.
 - **The app** shows its own "Signing out…" state while `logout()` runs.
@@ -1054,7 +1058,8 @@ Each step is built, tested and committed before the next one starts.
 | 5 | `auth` setting for calls and groups, `ApiRequest.accessToken`, `ApiResponse.canRetry`, `AuthSender`, bare client (5.7) | Done |
 | 6 | `ApiClient.refreshToken()` (5.2) | Done |
 | 7 | Try it in the sample app: force an expiry and watch the waiting calls continue | Done |
-| 8 | Phase 2b: `PendingCallsSender`, `finishBeforeLogout`, `afterPendingCalls()` (5.8) | Next |
+| 8 | Phase 2b: `PendingCallsSender`, `finishBeforeLogout`, `afterPendingCalls()` (5.8) | Done |
+| 9 | Logout and link: `SessionChanging`, no refresh by older calls, wait for a running refresh, one block at a time (5.8) | Next |
 
 ---
 
@@ -1078,10 +1083,14 @@ Each step is built, tested and committed before the next one starts.
 - No token store → calls go out without a token; a 401 is returned as a normal error.
 - `refreshToken()`: refreshes a token that is still valid; joins a running refresh; signed out → `SessionExpired`.
 - Logout waits for a call marked `finishBeforeLogout` (per call or group), including its retries and token refresh, and not for a normal call.
-- Logout stops waiting after 10 seconds (virtual time); a marked call still running is not sent again after the tokens are cleared.
-- During the wait, new `auth = true` calls → `SessionExpired`, `auth = false` calls go through, and `POST /logout` itself is let through. Afterwards new calls are accepted again, also when the logout failed or was cancelled.
+- Logout stops waiting after 10 seconds (virtual time); a marked call still running is not sent again once the logout itself has started.
+- During the wait, new `auth = true` calls → `SessionChanging`, `auth = false` calls go through, and `POST /logout` itself is let through. Afterwards new calls are accepted again, also when the logout failed or was cancelled.
 - Refresh rejected while a logout is running → only `LoggedOut` is emitted, not `Expired`.
 - `link()` waits for marked calls before `POST /link`.
+- During a logout or link, an older call that gets a 401 or waits for its retry starts no refresh → `SessionChanging`; `onSessionExpired` is not called.
+- A logout or link starts only after a running refresh is done.
+- `refreshToken()` during a logout or link → `SessionChanging`; the client passed to the block can refresh.
+- A logout started during a link runs after the link.
 - App start: `authState` is `Loading` until storage is read; requests made meanwhile wait, then go out with the saved token.
 - App start offline with an expired token: the request fails with `ApiError.Network`; the session is kept.
 - `AuthModule.create` twice with the same `baseUrl` returns the same instance.
@@ -1196,6 +1205,7 @@ Client impact if G1 is added: small. The host adds the new code to `AuthErrorRul
 | Refresh failed | The waiting call is not retried; `AuthSender` marks the response with `canRetry = false` (5.7) |
 | Session changes during a call | The call fails with `SessionExpired` and is never sent with another session's token; also after `link()` (5.3 step 8) |
 | Calls still running at logout | Logout waits up to 10 seconds for calls marked `finishBeforeLogout`; off by default (5.8) |
+| Calls during a logout or link | Fail with `SessionChanging`, not `SessionExpired`, because the user may still be signed in (5.8) |
 | Server ends the session | Pending calls fail with `SessionExpired`; the client can't finish them (5.3 step 5, 5.8) |
 | Signed out, `auth = true` | Sent without a token; a 401 is returned with no refresh (5.3 step 3) |
 | App asks for a refresh | Public `ApiClient.refreshToken()`; `AuthManager.requestTokenRefresh()` calls it (5.2, 6.1) |
