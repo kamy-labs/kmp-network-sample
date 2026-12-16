@@ -14,18 +14,24 @@ import com.tk.network.ApiClient
 import com.tk.network.ApiError
 import com.tk.network.ApiResult
 import com.tk.network.networkConfig
+import com.tk.network.ScopedHeaderProvider
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 
 @Serializable
 internal data class DemoUser(val id: Int, val name: String, val email: String)
 
+private var demoLanguage by mutableStateOf("en")
+
 private val demoClient = ApiClient(
     networkConfig {
         baseUrl = "https://jsonplaceholder.typicode.com"
         enableLogging = true
+        headerProviders += ScopedHeaderProvider { mapOf("Accept-Language" to demoLanguage) }
     },
 )
+
+private val usersApi = demoClient.group("users") { basePath = "/users" }
 
 @Composable
 internal fun NetworkDemo() {
@@ -34,12 +40,15 @@ internal fun NetworkDemo() {
 
     fun load(path: String) {
         message = "Loading..."
-        scope.launch { message = demoClient.get<DemoUser>(path).describe() }
+        scope.launch { message = usersApi.get<DemoUser>(path).describe() }
     }
 
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Button(onClick = { load("/users/1") }) { Text("Load user") }
-        Button(onClick = { load("/users/9999") }) { Text("Load missing user") }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Button(onClick = { load("/1") }) { Text("Load user") }
+        Button(onClick = { load("/9999") }) { Text("Load missing user") }
+        Button(onClick = { demoLanguage = if (demoLanguage == "en") "hi" else "en" }) {
+            Text("Language: $demoLanguage")
+        }
         Text(message)
     }
 }
