@@ -57,6 +57,19 @@ internal fun AuthDemo() {
                 }
             },
         ) { Text("Break refresh token, then 5 calls") }
+        Button(
+            onClick = {
+                run {
+                    val login = session.loginAsGuest()
+                    if (login is ApiResult.Success) {
+                        session.breakAccessToken()
+                        "Delete: " + session.deleteAccount().describe()
+                    } else {
+                        "Login: " + login.describe()
+                    }
+                }
+            },
+        ) { Text("New login, break access token, delete guest") }
         Text(message)
         Text("Session expired events: $expiredEvents")
     }

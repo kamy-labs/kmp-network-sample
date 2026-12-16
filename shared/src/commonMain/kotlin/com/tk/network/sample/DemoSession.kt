@@ -70,6 +70,15 @@ internal class DemoSession(baseUrl: String, qaKey: String, onSessionExpired: () 
 
     suspend fun refreshNow(): ApiResult<Unit> = api.refreshToken()
 
+    /** Deletes the guest account of this demo. Unlike [call], the server checks the access token here. */
+    suspend fun deleteAccount(): ApiResult<Unit> {
+        val result = api.delete<Unit>("/auth/v1/account", CallOptions(retry = RetryPolicy.NONE))
+        return result.map { store.clear() }
+    }
+
+    /** The server will reject the next call that needs a login. */
+    suspend fun breakAccessToken() = store.edit { it.copy(accessToken = "broken") }
+
     /** The next call must refresh first. */
     suspend fun expireAccessToken() = store.edit { it.copy(expiresAtEpochMs = 0) }
 
@@ -93,6 +102,8 @@ private class MemoryTokenStore : TokenStore {
     suspend fun startSession(response: TokenResponse) = mutex.withLock {
         tokens = response.toSnapshot(++lastGeneration)
     }
+
+    suspend fun clear() = mutex.withLock { tokens = null }
 
     suspend fun edit(change: (TokenSnapshot) -> TokenSnapshot) = mutex.withLock {
         tokens = tokens?.let(change)
