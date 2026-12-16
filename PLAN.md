@@ -551,6 +551,7 @@ internal fun interface Sender {
 
 // What the links tell each other, besides the call and its result:
 //   ApiRequest.accessToken: String?   set by AuthSender, written as the Authorization header by HttpSender
+//   ApiRequest.generation: Long?      the call's session; set by AuthSender on the first try, kept for retries (5.3 step 8)
 //   ApiResponse.canRetry: Boolean     true by default; AuthSender sets false when no valid token could be had
 ```
 
@@ -562,7 +563,7 @@ internal fun interface Sender {
 | `AuthSender` | The auth gate: puts a valid token on the request; on `tokenExpired`, gets a new one and sends once more (5.3) |
 | `HttpSender` | Makes one HTTP request. Helper functions build the headers (5.5) and parse the error envelope |
 | `TokenRefreshCoordinator` | Decides when to refresh; runs one refresh at a time |
-| `createSender()` | The only place that puts the chain, the coordinator and the bare client together |
+| `createSenderChain()` | The only place that puts the chain, the coordinator and the bare client together |
 
 **Rules**
 - **The order is fixed:** retry is outside the token link, so every retry passes the auth gate again, and a refresh never uses up a retry.
@@ -1050,8 +1051,8 @@ Each step is built, tested and committed before the next one starts.
 | 2 | Token settings in `NetworkConfig` (5.2) | Done |
 | 3 | Split `ApiClient` into `RetrySender` → `HttpSender`, with no behaviour change (5.7) | Done |
 | 4 | Coordinator: a waiting call fails with `SessionExpired` if the session changed, instead of using the new session's token; update the test `rejectedRefreshDoesNotRemoveANewerLogin` (5.3 step 8) | Done |
-| 5 | `auth` setting for calls and groups, `ApiRequest.accessToken`, `ApiResponse.canRetry`, `AuthSender`, bare client (5.7) | Next |
-| 6 | `ApiClient.refreshToken()` (5.2) | – |
+| 5 | `auth` setting for calls and groups, `ApiRequest.accessToken`, `ApiResponse.canRetry`, `AuthSender`, bare client (5.7) | Done |
+| 6 | `ApiClient.refreshToken()` (5.2) | Next |
 | 7 | Try it in the sample app: force an expiry and watch the waiting calls continue | – |
 | 8 | Phase 2b: `PendingCallsSender`, `finishBeforeLogout`, `afterPendingCalls()` (5.8) | – |
 
