@@ -124,7 +124,7 @@ flowchart LR
   includeBuild("modules/kmp-auth")
   ```
   Dependency substitution makes `implementation("com.tk.network:network")` / `("com.tk.auth:auth")` / `("com.tk.auth:auth-social")` resolve to local source. The plugin is resolved with `pluginManagement { includeBuild("modules/kmp-auth/auth-social-plugin") }`.
-- Auth depends on Network by Maven coordinates. When Auth is built standalone, it gets Network from `mavenLocal` / CI publish. Inside the host, `includeBuild` substitutes the local copy.
+- Auth depends on Network by Maven coordinates. When Auth is built standalone, it uses the `kmp-network` folder next to it (`includeBuild("../kmp-network")`). Inside the host, `includeBuild` substitutes the local copy.
 - The host folder is not a git repo yet. Step 0 is `git init` and creating the two remote repos.
 
 ### 3.1 Naming
@@ -1059,7 +1059,7 @@ Each step is built, tested and committed before the next one starts.
 | 6 | `ApiClient.refreshToken()` (5.2) | Done |
 | 7 | Try it in the sample app: force an expiry and watch the waiting calls continue | Done |
 | 8 | Phase 2b: `PendingCallsSender`, `finishBeforeLogout`, `afterPendingCalls()` (5.8) | Done |
-| 9 | Logout and link: `SessionChanging`, no refresh by older calls, wait for a running refresh, one block at a time (5.8) | Next |
+| 9 | Logout and link: `SessionChanging`, no refresh by older calls, wait for a running refresh, one block at a time (5.8) | Done |
 
 ---
 

@@ -79,6 +79,7 @@ kotlin {
         }
         commonMain.dependencies {
             implementation("com.tk.network:network")
+            implementation("com.tk.auth:auth")
             implementation(libs.kotlinx.serialization.json)
             implementation(libs.compose.runtime)
             implementation(libs.compose.foundation)

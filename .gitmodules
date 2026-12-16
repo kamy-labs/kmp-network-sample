@@ -1,3 +1,6 @@
 [submodule "modules/kmp-network"]
 	path = modules/kmp-network
 	url = git@github.com:kamy-labs/kmp-network.git
+[submodule "modules/kmp-auth"]
+	path = modules/kmp-auth
+	url = git@github.com:kamy-labs/kmp-auth.git
