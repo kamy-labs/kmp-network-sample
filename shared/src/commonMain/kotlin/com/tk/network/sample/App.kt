@@ -35,6 +35,7 @@ fun App() {
                 Text("Click me!")
             }
             NetworkDemo()
+            AuthDemo()
             AnimatedVisibility(showContent) {
                 val greeting = remember { Greeting().greet() }
                 Column(

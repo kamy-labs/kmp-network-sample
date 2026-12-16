@@ -1052,9 +1052,9 @@ Each step is built, tested and committed before the next one starts.
 | 3 | Split `ApiClient` into `RetrySender` → `HttpSender`, with no behaviour change (5.7) | Done |
 | 4 | Coordinator: a waiting call fails with `SessionExpired` if the session changed, instead of using the new session's token; update the test `rejectedRefreshDoesNotRemoveANewerLogin` (5.3 step 8) | Done |
 | 5 | `auth` setting for calls and groups, `ApiRequest.accessToken`, `ApiResponse.canRetry`, `AuthSender`, bare client (5.7) | Done |
-| 6 | `ApiClient.refreshToken()` (5.2) | Next |
-| 7 | Try it in the sample app: force an expiry and watch the waiting calls continue | – |
-| 8 | Phase 2b: `PendingCallsSender`, `finishBeforeLogout`, `afterPendingCalls()` (5.8) | – |
+| 6 | `ApiClient.refreshToken()` (5.2) | Done |
+| 7 | Try it in the sample app: force an expiry and watch the waiting calls continue | Done |
+| 8 | Phase 2b: `PendingCallsSender`, `finishBeforeLogout`, `afterPendingCalls()` (5.8) | Next |
 
 ---
 
