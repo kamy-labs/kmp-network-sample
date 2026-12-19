@@ -56,6 +56,7 @@ filter the console by `HttpClient`. More about this in
 | [shared/build.gradle.kts](shared/build.gradle.kts) | The dependencies, and reading the key from `local.properties` |
 | [Auth.kt](shared/src/commonMain/kotlin/com/tk/network/sample/Auth.kt) | Creating the `AuthManager` |
 | [SampleApplication.kt](androidApp/src/main/kotlin/com/tk/network/sample/SampleApplication.kt) and [AndroidManifest.xml](androidApp/src/main/AndroidManifest.xml) | Starting it on Android |
+| [data_extraction_rules.xml](androidApp/src/main/res/xml/data_extraction_rules.xml) and [backup_rules.xml](androidApp/src/main/res/xml/backup_rules.xml) | Keeping the session out of Android backups |
 | [MainViewController.kt](shared/src/iosMain/kotlin/com/tk/network/sample/MainViewController.kt) | Starting it on iOS |
 
 ## Project structure
