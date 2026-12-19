@@ -46,3 +46,4 @@ Pods/
 # Logs and crash dumps
 *.log
 *.hprof
+Config.local.xcconfig

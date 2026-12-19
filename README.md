@@ -32,8 +32,8 @@ qa.key=your-key
 **3. Run it.**
 
 - **Android:** run `androidApp` from Android Studio, or `./gradlew :androidApp:installDebug`.
-- **iOS:** open the [iosApp](iosApp) folder in Xcode and run it. For a real iPhone, set your `TEAM_ID` in
-  [Config.xcconfig](iosApp/Configuration/Config.xcconfig) and don't commit it.
+- **iOS:** open the [iosApp](iosApp) folder in Xcode and run it. For a real iPhone, create
+  `iosApp/Configuration/Config.local.xcconfig` with the line `TEAM_ID=your-team-id`. Git ignores this file.
 
 ## What the app shows
 

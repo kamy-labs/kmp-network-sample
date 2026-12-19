@@ -1,4 +1,6 @@
+// Set your own TEAM_ID in Config.local.xcconfig, which Git ignores.
 TEAM_ID=
+#include? "Config.local.xcconfig"
 
 PRODUCT_NAME=Kmpnetworksample
 PRODUCT_BUNDLE_IDENTIFIER=com.tk.network.sample.Kmpnetworksample$(TEAM_ID)
