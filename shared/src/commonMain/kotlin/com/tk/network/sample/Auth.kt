@@ -18,6 +18,7 @@ internal fun startAuth(platformContext: PlatformContext, clientInfo: ClientInfo)
             baseUrl = QaConfig.BASE_URL
             this.clientInfo = clientInfo
             defaultHeaders = mapOf("X-QA-Key" to QaConfig.KEY)
+            enableLogging = true // URLs and headers only. Use it in debug builds only in a real app.
         },
         platformContext,
     )

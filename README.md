@@ -40,11 +40,13 @@ qa.key=your-key
 | On the screen | Library | Code |
 |---|---|---|
 | Load user, missing user, language header | `kmp-network` with a public test API | [NetworkDemo.kt](shared/src/commonMain/kotlin/com/tk/network/sample/NetworkDemo.kt) |
-| Guest login, expired and rejected tokens | `kmp-network` with its own small in-memory session | [AuthDemo.kt](shared/src/commonMain/kotlin/com/tk/network/sample/AuthDemo.kt), [DemoSession.kt](shared/src/commonMain/kotlin/com/tk/network/sample/DemoSession.kt) |
-| The "kmp-auth" status line | `kmp-auth` | [Auth.kt](shared/src/commonMain/kotlin/com/tk/network/sample/Auth.kt) |
+| Guest login, logout, delete account, and the session status | `kmp-auth` | [AuthDemo.kt](shared/src/commonMain/kotlin/com/tk/network/sample/AuthDemo.kt) |
 
-The login buttons don't use `kmp-auth` yet, so they don't change its status line. In your own app, use `AuthManager`
-rather than copying `DemoSession`.
+The session is saved on the device, so you stay signed in after closing and reopening the app.
+
+The app prints its network calls. On Android, filter Logcat by `tag:System.out`. On an iPhone, run the app from Xcode and
+filter the console by `HttpClient`. More about this in
+[kmp-network](https://github.com/kamy-labs/kmp-network#network-log).
 
 ## Where to look when you copy the setup
 

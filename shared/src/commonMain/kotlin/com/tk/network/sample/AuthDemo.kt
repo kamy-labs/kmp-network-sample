@@ -4,91 +4,104 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import com.tk.auth.AuthError
+import com.tk.auth.AuthManager
+import com.tk.auth.AuthResult
+import com.tk.auth.AuthState
+import com.tk.auth.LoginMethod
+import com.tk.auth.SessionEvent
 import com.tk.network.ApiError
-import com.tk.network.ApiResult
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
-private var expiredEvents by mutableStateOf(0)
-
-private val session by lazy {
-    DemoSession(QaConfig.BASE_URL, QaConfig.KEY, onSessionExpired = { expiredEvents++ })
-}
-
-/** Tries the token refresh against the QA server. */
+/** Guest login, logout and account deletion with kmp-auth. */
 @Composable
 internal fun AuthDemo() {
-    if (QaConfig.BASE_URL.isEmpty() || QaConfig.KEY.isEmpty()) {
+    val manager = authManager
+    if (manager == null) {
         Text("Add qa.baseUrl and qa.key to local.properties to try the login")
-        return
+    } else {
+        AuthDemo(manager)
     }
+}
+
+@Composable
+private fun AuthDemo(manager: AuthManager) {
     val scope = rememberCoroutineScope()
-    var message by remember { mutableStateOf("Not signed in") }
+    val state by manager.authState.collectAsState()
+    var message by remember { mutableStateOf("") }
+    var lastEvent by remember { mutableStateOf("none") }
+    var isBusy by remember { mutableStateOf(false) }
 
-    fun run(action: suspend () -> String) {
-        message = "Loading..."
-        scope.launch { message = action() + "\nRefresh calls so far: ${session.refreshCalls}" }
+    LaunchedEffect(manager) {
+        manager.sessionEvents.collect { event ->
+            lastEvent = when (event) {
+                SessionEvent.Expired -> "session expired"
+                SessionEvent.LoggedOut -> "logged out"
+            }
+        }
     }
 
+    fun run(name: String, action: suspend () -> AuthResult<*>) {
+        isBusy = true
+        message = "$name..."
+        scope.launch {
+            try {
+                message = "$name: " + action().describe()
+            } finally {
+                isBusy = false
+            }
+        }
+    }
+
+    val isSignedIn = state is AuthState.SignedIn
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Button(onClick = { run { "Login: " + session.loginAsGuest().describe() } }) { Text("Guest login") }
+        Text("kmp-auth: " + state.describe())
         Button(
-            onClick = {
-                run {
-                    session.expireAccessToken()
-                    fiveCalls()
-                }
-            },
-        ) { Text("Expire token, then 5 calls") }
-        Button(onClick = { run { "Refresh: " + session.refreshNow().describe() } }) { Text("Refresh now") }
+            onClick = { run("Guest login") { manager.login(LoginMethod.Guest) } },
+            enabled = !isBusy && state == AuthState.SignedOut,
+        ) { Text("Guest login") }
         Button(
-            onClick = {
-                run {
-                    session.breakRefreshToken()
-                    fiveCalls()
-                }
-            },
-        ) { Text("Break refresh token, then 5 calls") }
+            onClick = { run("Logout") { manager.logout() } },
+            enabled = !isBusy && isSignedIn,
+        ) { Text("Logout") }
         Button(
-            onClick = {
-                run {
-                    val login = session.loginAsGuest()
-                    if (login is ApiResult.Success) {
-                        session.breakAccessToken()
-                        "Delete: " + session.deleteAccount().describe()
-                    } else {
-                        "Login: " + login.describe()
-                    }
-                }
-            },
-        ) { Text("New login, break access token, delete guest") }
+            onClick = { run("Delete account") { manager.deleteAccount() } },
+            enabled = !isBusy && isSignedIn,
+        ) { Text("Delete account") }
         Text(message)
-        Text("Session expired events: $expiredEvents")
+        Text("Last session event: $lastEvent")
     }
 }
 
-/** Five calls at the same time, for example "5 x HTTP 200". */
-private suspend fun fiveCalls(): String = coroutineScope {
-    List(5) { async { session.call().describe() } }.awaitAll()
-        .groupingBy { it }.eachCount()
-        .entries.joinToString("\n") { "${it.value} x ${it.key}" }
+private fun AuthState.describe(): String = when (this) {
+    AuthState.Loading -> "loading"
+    AuthState.SignedOut -> "signed out"
+    is AuthState.SignedIn -> "signed in"
 }
 
-private fun ApiResult<Unit>.describe(): String = when (this) {
-    is ApiResult.Success -> "HTTP $status"
-    is ApiResult.Failure -> when (val error = error) {
-        is ApiError.Http -> "HTTP error ${error.status} ${error.code}"
-        is ApiError.Network -> "No connection"
-        is ApiError.Serialization -> "Unexpected response format"
-        ApiError.SessionExpired -> "Session expired"
-        ApiError.SessionChanging -> "Session is changing, try again"
+private fun AuthResult<*>.describe(): String = when (this) {
+    is AuthResult.Success -> "done"
+    is AuthResult.Failure -> when (val error = error) {
+        is AuthError.Api -> error.error.describe()
+        is AuthError.StorageFailed -> "Secure storage can't be used right now"
+        AuthError.ChallengeExpired -> "The login took too long, try again"
+        is AuthError.ProviderNotSupported -> "The server doesn't allow ${error.provider} login here"
+        else -> "Failed: $error"
     }
+}
+
+private fun ApiError.describe(): String = when (this) {
+    is ApiError.Http -> "HTTP error $status $code"
+    is ApiError.Network -> "No connection"
+    is ApiError.Serialization -> "Unexpected response format"
+    ApiError.SessionExpired -> "Session expired"
+    ApiError.SessionChanging -> "Session is changing, try again"
 }
