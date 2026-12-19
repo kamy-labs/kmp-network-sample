@@ -14,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
+import com.tk.auth.AuthState
 import org.jetbrains.compose.resources.painterResource
 
 import kmpnetworksample.shared.generated.resources.Res
@@ -34,6 +35,7 @@ fun App() {
             Button(onClick = { showContent = !showContent }) {
                 Text("Click me!")
             }
+            AuthStatus()
             NetworkDemo()
             AuthDemo()
             AnimatedVisibility(showContent) {
@@ -48,4 +50,17 @@ fun App() {
             }
         }
     }
+}
+
+/** Shows that the session saved by kmp-auth is read when the app starts. */
+@Composable
+private fun AuthStatus() {
+    val manager = authManager ?: return
+    val state by manager.authState.collectAsState()
+    val text = when (state) {
+        AuthState.Loading -> "loading"
+        AuthState.SignedOut -> "signed out"
+        is AuthState.SignedIn -> "signed in"
+    }
+    Text("kmp-auth: $text")
 }
